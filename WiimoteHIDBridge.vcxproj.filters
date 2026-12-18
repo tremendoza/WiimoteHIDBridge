@@ -62,6 +62,9 @@
     <ClInclude Include="HIDMiniport.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="WiimoteInfo.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <Inf Include="WiimoteHIDBridge.inf">

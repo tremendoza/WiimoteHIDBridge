@@ -171,6 +171,7 @@ if exist "$(OutDir)WiimoteHIDBridge.cer" copy /Y "$(OutDir)WiimoteHIDBridge.cer"
     <ClInclude Include="Trace.h" />
     <ClInclude Include="Wiimote.h" />
     <ClInclude Include="WiimoteData.h" />
+    <ClInclude Include="WiimoteInfo.h" />
   </ItemGroup>
   <ItemGroup>
     <Inf Include="WiimoteHIDBridge.inf">

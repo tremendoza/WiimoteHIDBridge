@@ -8,8 +8,17 @@ Abstract: Handles user-mode requests from the companion app, intercepts internal
 #include "AppBridge.h"
 #include "Device.h"
 #include "Shared.h"
+#include "WiimoteInfo.h"
 #include "Trace.h"
 #include "hidminiport.h"
+#include "Bluetooth.h"
+
+#ifndef WIIMOTE_ASYNC_WRITES
+#define WIIMOTE_ASYNC_WRITES 1
+#endif
+
+#define MAX_PENDING_AUDIO_WRITES 4
+#define MAX_PENDING_WRITES       16
 
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL AppBridgeIoDeviceControl;
 EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL AppBridgeIoInternalDeviceControl;
@@ -29,7 +38,6 @@ NTSTATUS AppBridgeCreateQueues(_In_ WDFDEVICE Device, _In_ PDEVICE_CONTEXT Devic
     QueueConfig.EvtIoInternalDeviceControl = AppBridgeIoInternalDeviceControl;
     QueueConfig.EvtIoWrite = AppBridgeIoWrite;
 
-    // Initialize object attributes and enforce PASSIVE_LEVEL execution on the queue
     WDF_OBJECT_ATTRIBUTES_INIT(&QueueAttributes);
     QueueAttributes.ExecutionLevel = WdfExecutionLevelPassive;
 
@@ -75,11 +83,7 @@ VOID AppBridgeIoWrite(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_t 
     PDEVICE_CONTEXT DeviceContext = GetDeviceContext(Device);
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
 
-    if (BluetoothContext->ConnectionState != WiimoteStateConnected)
-    {
-        BluetoothCheckAndConnect(DeviceContext);
-    }
-
+    // PATCH: never block write path on BluetoothCheckAndConnect; fail fast if disconnected
     if (BluetoothContext->ConnectionState != WiimoteStateConnected)
     {
         WdfRequestComplete(Request, STATUS_DEVICE_NOT_CONNECTED);
@@ -95,7 +99,41 @@ VOID AppBridgeIoWrite(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_t 
         return;
     }
 
-    // Allocate memory for Payload + 1 byte for the mandatory 0xA2 HID Output Header
+#if WIIMOTE_ASYNC_WRITES
+    {
+        // Never let output reports pile up in the Bluetooth stack: a long backlog is purged
+        // at DISPATCH_LEVEL on disconnect and trips the DPC watchdog (0x133).
+        BOOLEAN IsAudio = (inputBufferLength > 0 && ((PUCHAR)inputBuffer)[0] == 0x18);
+        LONG Pending = ReadAcquire(&BluetoothContext->PendingWrites);
+        if (Pending >= (IsAudio ? MAX_PENDING_AUDIO_WRITES : MAX_PENDING_WRITES))
+        {
+            // Late audio is useless, so drop it quietly. Report other drops so they can be retried.
+            if (IsAudio) WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, inputBufferLength);
+            else WdfRequestComplete(Request, STATUS_DEVICE_BUSY);
+            return;
+        }
+
+        WDFREQUEST BrbRequest = NULL;
+        WDFMEMORY BrbMemory = NULL;
+        PVOID BrbBuffer = NULL;
+
+        Status = BluetoothCreateRequestAndBuffer(Device, DeviceContext->IoTarget, inputBufferLength + 1, &BrbRequest, &BrbMemory, &BrbBuffer);
+        if (!NT_SUCCESS(Status))
+        {
+            WdfRequestComplete(Request, Status);
+            return;
+        }
+
+        ((PUCHAR)BrbBuffer)[0] = 0xA2;
+        RtlCopyMemory(((PUCHAR)BrbBuffer) + 1, inputBuffer, inputBufferLength);
+
+        Status = BluetoothTransferToDevice(DeviceContext, BrbRequest, BrbMemory, FALSE);
+        // Report the byte count. Without it WriteFile returns 0 bytes written and the DLL
+        // resends the LED report on every 4 ms poll.
+        WdfRequestCompleteWithInformation(Request, Status, NT_SUCCESS(Status) ? inputBufferLength : 0);
+        return;
+    }
+#else
     WDFMEMORY Memory;
     Status = WdfMemoryCreate(WDF_NO_OBJECT_ATTRIBUTES, NonPagedPool, BLUETOOTH_POOL_TAG, inputBufferLength + 1, &Memory, NULL);
     if (!NT_SUCCESS(Status))
@@ -105,15 +143,15 @@ VOID AppBridgeIoWrite(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_t 
     }
 
     PUCHAR buffer = (PUCHAR)WdfMemoryGetBuffer(Memory, NULL);
-    buffer[0] = 0xA2; // Inject L2CAP HID Output Transaction Header
+    buffer[0] = 0xA2;
     RtlCopyMemory(buffer + 1, inputBuffer, inputBufferLength);
 
-    // Safe execution at PASSIVE_LEVEL
     Status = BluetoothTransferToDevice(DeviceContext, NULL, Memory, TRUE);
 
     WdfObjectDelete(Memory);
 
     WdfRequestComplete(Request, Status);
+#endif
 }
 
 VOID AppBridgeIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ size_t OutputBufferLength, _In_ size_t InputBufferLength, _In_ ULONG IoControlCode)
@@ -131,9 +169,8 @@ VOID AppBridgeIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_
             return;
         }
 
-        // If disconnected, query hardware Bluetooth MAC connection state.
-        // If MAC is reconnected, open L2CAP channels immediately!
-        if (BluetoothContext->ConnectionState != WiimoteStateConnected)
+        // PATCH: only kick connect when completely disconnected, never while already Connecting
+        if (BluetoothContext->ConnectionState == WiimoteStateDisconnected)
         {
             BluetoothCheckAndConnect(DeviceContext);
         }
@@ -158,10 +195,38 @@ VOID AppBridgeIoDeviceControl(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_
             WdfRequestComplete(Request, Status);
         }
     }
+    else if (IoControlCode == IOCTL_WIIMOTE_GET_INFO)
+    {
+        if (OutputBufferLength < sizeof(WIIMOTE_BRIDGE_INFO))
+        {
+            WdfRequestComplete(Request, STATUS_BUFFER_TOO_SMALL);
+            return;
+        }
+
+        PVOID Buffer = NULL;
+        NTSTATUS Status = WdfRequestRetrieveOutputBuffer(Request, sizeof(WIIMOTE_BRIDGE_INFO), &Buffer, NULL);
+        if (NT_SUCCESS(Status) && Buffer != NULL)
+        {
+            PWIIMOTE_BRIDGE_INFO Info = (PWIIMOTE_BRIDGE_INFO)Buffer;
+            RtlZeroMemory(Info, sizeof(*Info));
+            Info->Version = 1;
+            Info->Connected = (BluetoothContext->ConnectionState == WiimoteStateConnected) ? 1 : 0;
+            Info->BluetoothAddress = (ULONGLONG)BluetoothContext->DeviceAddress;
+            Info->ConnectedSince = Info->Connected ? BluetoothContext->ConnectedSince.QuadPart : 0;
+            WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, sizeof(WIIMOTE_BRIDGE_INFO));
+        }
+        else
+        {
+            WdfRequestComplete(Request, Status);
+        }
+    }
     else if (IoControlCode == IOCTL_WIIMOTE_INITIALIZE)
     {
         Trace("Received IOCTL_WIIMOTE_INITIALIZE from Companion App - Checking connection state & initializing...");
-        BluetoothCheckAndConnect(DeviceContext);
+        if (BluetoothContext->ConnectionState == WiimoteStateDisconnected)
+        {
+            BluetoothCheckAndConnect(DeviceContext);
+        }
         WiimoteStart(DeviceContext);
         WdfRequestComplete(Request, STATUS_SUCCESS);
     }

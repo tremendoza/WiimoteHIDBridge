@@ -23,7 +23,9 @@ Abstract: Declares Bluetooth structures, constants, and function prototypes.
 
 #define BLUETOOTH_POOL_TAG 'BthW'
 #define BLUETOOTH_ADDRESS_STRING_SIZE 13
-#define SYNCHRONOUS_CALL_TIMEOUT WDF_REL_TIMEOUT_IN_SEC(5)
+// PATCH: lowered from 5s to 1s so a wedged BRB never stalls both channels for 10s
+#define SYNCHRONOUS_CALL_TIMEOUT WDF_REL_TIMEOUT_IN_SEC(1)
+#define WIIMOTE_READ_BUFFER_SIZE 50
 
 typedef enum _WIIMOTE_CONN_STATE {
     WiimoteStateDisconnected = 0,
@@ -40,11 +42,30 @@ typedef struct _BLUETOOTH_DEVICE_CONTEXT {
     UNICODE_STRING DeviceNameString;
     L2CAP_CHANNEL_HANDLE ControlChannelHandle;
     L2CAP_CHANNEL_HANDLE InterruptChannelHandle;
-    size_t ReadBufferSize;
 
     // --- State Management ---
+    KSPIN_LOCK StateLock;              // PATCH: synchronizes ConnectionState, handles, and ConnectedSince
+    BOOLEAN RemoteDisconnected;        // PATCH: set on IndicationRemoteDisconnect / read drop so close skips slow BRB
+    BOOLEAN DisconnectCleanupQueued;   // PATCH: serializes passive disconnect/reset cleanup
+    LONG PendingWrites;                // async output reports not yet sent by the Bluetooth stack
+    LONG ActiveIoCount;                // PATCH: tracks in-flight BRB requests against channel teardown
+    WDFWORKITEM DisconnectWorkItem;    // PATCH: runs WiimoteReset/SignalDeviceIsGone at PASSIVE_LEVEL off DPC
     WIIMOTE_CONN_STATE ConnectionState;
     LARGE_INTEGER LastConnectAttemptTime;
+    LARGE_INTEGER ConnectedSince;
+
+    // --- Channel lifetime ---
+    WDFWAITLOCK ChannelLock;           // serializes connect and close (PASSIVE_LEVEL only)
+    KEVENT OpenIdle;                   // signaled when no channel-open sequence is pending
+    KEVENT ReaderIdle;                 // signaled when the continuous reader is fully stopped
+    BOOLEAN Stopping;                  // set while leaving D0; blocks new connections
+
+    // --- Continuous reader, allocated once and reused ---
+    WDFREQUEST ReaderRequest;
+    WDFMEMORY ReaderMemory;            // wraps ReaderBrb
+    struct _BRB_L2CA_ACL_TRANSFER ReaderBrb;
+    UCHAR ReaderBuffer[WIIMOTE_READ_BUFFER_SIZE];
+    KDPC ReaderDpc;                    // resubmits reads without recursing
 } BLUETOOTH_DEVICE_CONTEXT, * PBLUETOOTH_DEVICE_CONTEXT;
 
 struct _DEVICE_CONTEXT;
@@ -58,5 +79,6 @@ VOID BluetoothStopReconnectionLoop(_In_ struct _DEVICE_CONTEXT* DeviceContext);
 NTSTATUS BluetoothOpenChannels(_In_ struct _DEVICE_CONTEXT* DeviceContext);
 NTSTATUS BluetoothCloseChannels(_In_ struct _DEVICE_CONTEXT* DeviceContext);
 NTSTATUS BluetoothTransferToDevice(_In_ struct _DEVICE_CONTEXT* DeviceContext, _In_ WDFREQUEST Request, _In_ WDFMEMORY Memory, _In_ BOOLEAN Synchronous);
+VOID BluetoothQueueDisconnectCleanup(_In_ struct _DEVICE_CONTEXT* DeviceContext);
 NTSTATUS BluetoothStartContiniousReader(_In_ struct _DEVICE_CONTEXT* DeviceContext);
-
+NTSTATUS BluetoothCreateRequestAndBuffer(_In_ WDFDEVICE Device, _In_ WDFIOTARGET IoTarget, _In_ SIZE_T BufferSize, _Outptr_ WDFREQUEST* Request, _Outptr_ WDFMEMORY* Memory, _Outptr_opt_result_buffer_(BufferSize) PVOID* Buffer);

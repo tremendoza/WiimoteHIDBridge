@@ -9,11 +9,72 @@ Abstract: Manages Bluetooth L2CAP connection handling, asynchronous packet reads
 #include "Device.h"
 #include "Trace.h"
 
+// PATCH: tunables
+#define WIIMOTE_RECONNECT_THROTTLE_100NS   5000000LL     // 500 ms between connection checks
+
 EVT_WDF_REQUEST_COMPLETION_ROUTINE ControlChannelCompletion;
 EVT_WDF_REQUEST_COMPLETION_ROUTINE InterruptChannelCompletion;
 VOID L2CAPCallback(_In_ PVOID Context, _In_ INDICATION_CODE Indication, _In_ PINDICATION_PARAMETERS Parameters);
 EVT_WDF_REQUEST_COMPLETION_ROUTINE TransferToDeviceCompletion;
 EVT_WDF_REQUEST_COMPLETION_ROUTINE ReadFromDeviceCompletion;
+KDEFERRED_ROUTINE ReaderDpcRoutine;
+static VOID BluetoothCloseChannelsLocked(_In_ PDEVICE_CONTEXT DeviceContext);
+static VOID ReaderSubmit(_In_ PDEVICE_CONTEXT DeviceContext);
+
+static VOID BluetoothDisconnectWorkItem(_In_ WDFWORKITEM WorkItem)
+{
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
+    PDEVICE_CONTEXT DeviceContext = GetDeviceContext(device);
+    PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+    BluetoothContext->DisconnectCleanupQueued = FALSE;
+    KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+
+    // Let any pending open finish so that we own every handle before closing
+    KeWaitForSingleObject(&BluetoothContext->OpenIdle, Executive, KernelMode, FALSE, NULL);
+
+    WdfWaitLockAcquire(BluetoothContext->ChannelLock, NULL);
+    // A newer connection may already exist. Only clean up if we are still disconnected.
+    if (BluetoothContext->ConnectionState == WiimoteStateDisconnected &&
+        KeReadStateEvent(&BluetoothContext->OpenIdle))
+    {
+        BluetoothCloseChannelsLocked(DeviceContext);
+        WiimoteReset(DeviceContext);
+        SignalDeviceIsGone(DeviceContext);
+    }
+    WdfWaitLockRelease(BluetoothContext->ChannelLock);
+}
+
+VOID BluetoothQueueDisconnectCleanup(_In_ PDEVICE_CONTEXT DeviceContext)
+{
+    PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+    if (BluetoothContext->DisconnectCleanupQueued || BluetoothContext->DisconnectWorkItem == NULL)
+    {
+        KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+        return;
+    }
+    BluetoothContext->DisconnectCleanupQueued = TRUE;
+    KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+
+    WdfWorkItemEnqueue(BluetoothContext->DisconnectWorkItem);
+}
+
+static VOID BluetoothSetDisconnectedLocked(
+    _Inout_ PBLUETOOTH_DEVICE_CONTEXT BluetoothContext,
+    _In_ BOOLEAN RemoteDrop)
+{
+    // Handles are deliberately kept: every opened channel must still be closed.
+    BluetoothContext->ConnectionState = WiimoteStateDisconnected;
+    BluetoothContext->ConnectedSince.QuadPart = 0;
+    if (RemoteDrop)
+    {
+        BluetoothContext->RemoteDisconnected = TRUE;
+    }
+}
 
 NTSTATUS GetVendorAndProductID(_In_ WDFIOTARGET IoTarget, _Out_ USHORT* VendorID, _Out_ USHORT* ProductID)
 {
@@ -45,10 +106,58 @@ NTSTATUS BluetoothPrepare(_In_ PDEVICE_CONTEXT DeviceContext)
     WDF_MEMORY_DESCRIPTOR DeviceInfoMemDescriptor;
     BTH_DEVICE_INFO DeviceInfo;
 
+    KeInitializeSpinLock(&BluetoothContext->StateLock);   // PATCH
+    BluetoothContext->RemoteDisconnected = FALSE;        // PATCH
+    BluetoothContext->DisconnectCleanupQueued = FALSE;   // PATCH
+    BluetoothContext->ActiveIoCount = 0;                 // PATCH
+    BluetoothContext->PendingWrites = 0;
     BluetoothContext->ControlChannelHandle = NULL;
     BluetoothContext->InterruptChannelHandle = NULL;
     BluetoothContext->ConnectionState = WiimoteStateDisconnected;
     BluetoothContext->LastConnectAttemptTime.QuadPart = 0;
+    BluetoothContext->ConnectedSince.QuadPart = 0;
+    BluetoothContext->Stopping = FALSE;
+    KeInitializeEvent(&BluetoothContext->OpenIdle, NotificationEvent, TRUE);
+    KeInitializeEvent(&BluetoothContext->ReaderIdle, NotificationEvent, TRUE);
+    KeInitializeDpc(&BluetoothContext->ReaderDpc, ReaderDpcRoutine, DeviceContext);
+
+    {
+        WDF_OBJECT_ATTRIBUTES attrs;
+        WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+        attrs.ParentObject = DeviceContext->Device;
+
+        if (BluetoothContext->ChannelLock == NULL)
+        {
+            Status = WdfWaitLockCreate(&attrs, &BluetoothContext->ChannelLock);
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        if (BluetoothContext->ReaderRequest == NULL)
+        {
+            Status = WdfRequestCreate(&attrs, DeviceContext->IoTarget, &BluetoothContext->ReaderRequest);
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+        if (BluetoothContext->ReaderMemory == NULL)
+        {
+            Status = WdfMemoryCreatePreallocated(&attrs, &BluetoothContext->ReaderBrb,
+                sizeof(BluetoothContext->ReaderBrb), &BluetoothContext->ReaderMemory);
+            if (!NT_SUCCESS(Status)) return Status;
+        }
+    }
+
+    if (BluetoothContext->DisconnectWorkItem == NULL)
+    {
+        WDF_WORKITEM_CONFIG wiConfig;
+        WDF_OBJECT_ATTRIBUTES wiAttrs;
+        WDF_WORKITEM_CONFIG_INIT(&wiConfig, BluetoothDisconnectWorkItem);
+        wiConfig.AutomaticSerialization = FALSE;
+        WDF_OBJECT_ATTRIBUTES_INIT(&wiAttrs);
+        wiAttrs.ParentObject = DeviceContext->Device;
+        Status = WdfWorkItemCreate(&wiConfig, &wiAttrs, &BluetoothContext->DisconnectWorkItem);
+        if (!NT_SUCCESS(Status))
+        {
+            return Status;
+        }
+    }
 
     Status = WdfFdoQueryForInterface(
         DeviceContext->Device, &GUID_BTHDDI_PROFILE_DRIVER_INTERFACE,
@@ -105,7 +214,6 @@ BOOLEAN BluetoothIsDeviceConnected(_In_ PDEVICE_CONTEXT DeviceContext)
 
     if (NT_SUCCESS(Status))
     {
-        // Query Bluetooth hardware connection state for specific target MAC address
         if ((DeviceInfo.flags & BTH_DEVICE_CONNECTED) || (DeviceInfo.flags & BDIF_CONNECTED))
         {
             Trace("Bluetooth Hardware Status: MAC %012I64x IS CONNECTED (flags=0x%x)", DeviceInfo.address, DeviceInfo.flags);
@@ -127,59 +235,88 @@ BOOLEAN BluetoothIsDeviceConnected(_In_ PDEVICE_CONTEXT DeviceContext)
 NTSTATUS BluetoothCheckAndConnect(_In_ PDEVICE_CONTEXT DeviceContext)
 {
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
-
-    // 1. If already connected or actively opening channels, return immediately!
-    if (BluetoothContext->ConnectionState == WiimoteStateConnected ||
-        BluetoothContext->ConnectionState == WiimoteStateConnecting)
-    {
-        return STATUS_SUCCESS;
-    }
-
-    // 2. Throttle connection checks to at most once every 2 seconds (20,000,000 100-ns units)
+    NTSTATUS Status = STATUS_SUCCESS;
     LARGE_INTEGER CurrentTime;
+    KIRQL oldIrql;
+
+    if (BluetoothContext->ConnectionState == WiimoteStateConnected) return STATUS_SUCCESS;
+
+    WdfWaitLockAcquire(BluetoothContext->ChannelLock, NULL);
     KeQuerySystemTime(&CurrentTime);
 
-    if ((CurrentTime.QuadPart - BluetoothContext->LastConnectAttemptTime.QuadPart) < 20000000LL)
+    if (BluetoothContext->Stopping)
     {
-        return STATUS_DEVICE_NOT_CONNECTED;
+        Status = STATUS_DEVICE_NOT_CONNECTED;
     }
-
-    BluetoothContext->LastConnectAttemptTime = CurrentTime;
-
-    // 3. Query Bluetooth hardware connection state for target MAC address
-    if (BluetoothIsDeviceConnected(DeviceContext))
+    else if (!KeReadStateEvent(&BluetoothContext->OpenIdle) ||
+        BluetoothContext->ConnectionState == WiimoteStateConnected)
     {
-        Trace("Bluetooth state IS CONNECTED. Opening L2CAP channels for Wiimote %wZ...", &BluetoothContext->DeviceAddressString);
-        BluetoothContext->ConnectionState = WiimoteStateConnecting;
-
-        NTSTATUS Status = BluetoothOpenChannels(DeviceContext);
-        if (!NT_SUCCESS(Status))
-        {
-            BluetoothContext->ConnectionState = WiimoteStateDisconnected;
-            WiimoteReset(DeviceContext);
-        }
-        return Status;
+        // An attempt is still pending (never start a second one on top of it), or we are done
+        Status = STATUS_SUCCESS;
+    }
+    else if ((CurrentTime.QuadPart - BluetoothContext->LastConnectAttemptTime.QuadPart) < WIIMOTE_RECONNECT_THROTTLE_100NS)
+    {
+        Status = STATUS_DEVICE_NOT_CONNECTED;
     }
     else
     {
-        Trace("Bluetooth state is NOT connected. Clearing queues and resting...");
-        BluetoothContext->ConnectionState = WiimoteStateDisconnected;
-        WiimoteReset(DeviceContext);
-        return STATUS_DEVICE_NOT_CONNECTED;
+        BluetoothContext->LastConnectAttemptTime = CurrentTime;
+
+        // Close anything left over from the previous connection
+        BluetoothCloseChannelsLocked(DeviceContext);
+
+        if (BluetoothIsDeviceConnected(DeviceContext))
+        {
+            Trace("Opening L2CAP channels for Wiimote %wZ...", &BluetoothContext->DeviceAddressString);
+
+            KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+            BluetoothContext->RemoteDisconnected = FALSE;
+            BluetoothContext->ConnectionState = WiimoteStateConnecting;
+            KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+
+            KeClearEvent(&BluetoothContext->OpenIdle);
+            Status = BluetoothOpenChannels(DeviceContext);
+            if (!NT_SUCCESS(Status))
+            {
+                KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+                BluetoothSetDisconnectedLocked(BluetoothContext, FALSE);
+                KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+                WiimoteReset(DeviceContext);
+                KeSetEvent(&BluetoothContext->OpenIdle, IO_NO_INCREMENT, FALSE);
+            }
+        }
+        else
+        {
+            WiimoteReset(DeviceContext);
+            Status = STATUS_DEVICE_NOT_CONNECTED;
+        }
     }
+
+    WdfWaitLockRelease(BluetoothContext->ChannelLock);
+    return Status;
 }
 
 NTSTATUS BluetoothStartReconnectionLoop(_In_ PDEVICE_CONTEXT DeviceContext)
 {
-    // State/event-driven connection trigger - NO TIMER
-    return BluetoothCheckAndConnect(DeviceContext);
+    DeviceContext->BluetoothContext.Stopping = FALSE;
+    // "Not connected yet" must not fail D0Entry; the app's IOCTLs retry later
+    (VOID)BluetoothCheckAndConnect(DeviceContext);
+    return STATUS_SUCCESS;
 }
 
 VOID BluetoothStopReconnectionLoop(_In_ PDEVICE_CONTEXT DeviceContext)
 {
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
+
+    WdfWaitLockAcquire(BluetoothContext->ChannelLock, NULL);
+    BluetoothContext->Stopping = TRUE;
+    WdfWaitLockRelease(BluetoothContext->ChannelLock);
+
+    // Never leave D0 with an open request or a cleanup work item still running
+    KeWaitForSingleObject(&BluetoothContext->OpenIdle, Executive, KernelMode, FALSE, NULL);
+    WdfWorkItemFlush(BluetoothContext->DisconnectWorkItem);
+
     BluetoothCloseChannels(DeviceContext);
-    BluetoothContext->ConnectionState = WiimoteStateDisconnected;
     WiimoteReset(DeviceContext);
 }
 
@@ -259,7 +396,7 @@ NTSTATUS SendBRB(_In_ PDEVICE_CONTEXT DeviceContext, _In_opt_ WDFREQUEST OptRequ
     return Status;
 }
 
-NTSTATUS SendBRBSynchronous(_In_ PDEVICE_CONTEXT DeviceContext, _In_opt_ WDFREQUEST OptRequest, _In_ struct _BRB* BRB)
+NTSTATUS SendBRBSynchronous(_In_ PDEVICE_CONTEXT DeviceContext, _In_opt_ WDFREQUEST OptRequest, _In_ struct _BRB* BRB, _In_ BOOLEAN UseTimeout = TRUE)
 {
     NTSTATUS Status = STATUS_SUCCESS;
     WDF_REQUEST_SEND_OPTIONS SendOptions;
@@ -289,13 +426,16 @@ NTSTATUS SendBRBSynchronous(_In_ PDEVICE_CONTEXT DeviceContext, _In_opt_ WDFREQU
         return Status;
     }
 
-    WDF_REQUEST_SEND_OPTIONS_INIT(&SendOptions, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS | WDF_REQUEST_SEND_OPTION_TIMEOUT);
-    WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&SendOptions, SYNCHRONOUS_CALL_TIMEOUT);
+    WDF_REQUEST_SEND_OPTIONS_INIT(&SendOptions, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
+    if (UseTimeout)
+    {
+        WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&SendOptions, SYNCHRONOUS_CALL_TIMEOUT);
+    }
 
     WdfRequestSend(Request, DeviceContext->IoTarget, &SendOptions);
     Status = WdfRequestGetStatus(Request);
 
-    if (!NT_SUCCESS(Status))
+    if (OptRequest == NULL || !NT_SUCCESS(Status))
     {
         WdfObjectDelete(Request);
     }
@@ -323,17 +463,13 @@ VOID L2CAPCallback(_In_ PVOID Context, _In_ INDICATION_CODE Indication, _In_ PIN
     if (Indication == IndicationRemoteDisconnect)
     {
         Trace("Wiimote Remote Disconnect detected! Resetting state & scheduling reconnection scan...");
-        
-        // CRITICAL BSOD FIX (Bluetooth Verifier):
-        // 1. Do NOT call BRB_L2CA_CLOSE_CHANNEL after remote disconnect indication!
-        //    The Bluetooth stack (BthPort) has already unmapped/closed the L2CAP channel.
-        // 2. L2CAPCallback runs at DISPATCH_LEVEL; never invoke synchronous BRB calls here.
-        BluetoothContext->InterruptChannelHandle = NULL;
-        BluetoothContext->ControlChannelHandle = NULL;
-        BluetoothContext->ConnectionState = WiimoteStateDisconnected;
 
-        WiimoteReset(DeviceContext);
-        SignalDeviceIsGone(DeviceContext);
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+        BluetoothSetDisconnectedLocked(BluetoothContext, TRUE);
+        KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+
+        BluetoothQueueDisconnectCleanup(DeviceContext);
     }
 }
 
@@ -366,7 +502,7 @@ NTSTATUS OpenChannel(_In_ PDEVICE_CONTEXT DeviceContext, _In_opt_ struct _BRB* P
     BRBOpenChannel->ConfigOut.FlushTO.Preferred = L2CAP_DEFAULT_FLUSHTO;
     BRBOpenChannel->ConfigOut.ExtraOptions = 0;
     BRBOpenChannel->ConfigOut.NumExtraOptions = 0;
-    BRBOpenChannel->ConfigOut.LinkTO = 1; // 1s Link Timeout for fast reconnection failure recovery
+    BRBOpenChannel->ConfigOut.LinkTO = 1;
     BRBOpenChannel->IncomingQueueDepth = 50;
     BRBOpenChannel->ReferenceObject = (PVOID)WdfDeviceWdmGetDeviceObject(DeviceContext->Device);
 
@@ -385,30 +521,44 @@ NTSTATUS OpenChannel(_In_ PDEVICE_CONTEXT DeviceContext, _In_opt_ struct _BRB* P
     return Status;
 }
 
+// Ends a failed or abandoned open sequence. May run at DISPATCH_LEVEL, so closing is deferred.
+static VOID BluetoothFailOpen(_In_ PDEVICE_CONTEXT DeviceContext)
+{
+    PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+    BluetoothSetDisconnectedLocked(BluetoothContext, FALSE);
+    KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+
+    BluetoothQueueDisconnectCleanup(DeviceContext);
+    KeSetEvent(&BluetoothContext->OpenIdle, IO_NO_INCREMENT, FALSE); // must be last
+}
+
 VOID ControlChannelCompletion(_In_ WDFREQUEST Request, _In_ WDFIOTARGET IoTarget, _In_ PWDF_REQUEST_COMPLETION_PARAMS Params, _In_ WDFCONTEXT Context)
 {
     NTSTATUS Status = Params->IoStatus.Status;
     PDEVICE_CONTEXT DeviceContext = GetDeviceContext(WdfIoTargetGetDevice(IoTarget));
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
-    struct _BRB_L2CA_OPEN_CHANNEL* UsedBRBOpenChannel = (struct _BRB_L2CA_OPEN_CHANNEL*)Context;
+    L2CAP_CHANNEL_HANDLE Handle = ((struct _BRB_L2CA_OPEN_CHANNEL*)Context)->ChannelHandle;
 
     TraceStatus("Control Channel Open Result", Status);
-
-    if (!NT_SUCCESS(Status))
-    {
-        CleanUpCompletedRequest(Request, IoTarget, Context);
-        
-        BluetoothCloseChannels(DeviceContext);
-        BluetoothContext->ConnectionState = WiimoteStateDisconnected;
-        WiimoteReset(DeviceContext);
-        return;
-    }
-
-    BluetoothContext->ControlChannelHandle = UsedBRBOpenChannel->ChannelHandle;
     CleanUpCompletedRequest(Request, IoTarget, Context);
 
-    // Open Interrupt Channel (PSM 0x13)
-    OpenChannel(DeviceContext, NULL, 0x13, L2CAPCallback, InterruptChannelCompletion);
+    if (NT_SUCCESS(Status))
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+        BluetoothContext->ControlChannelHandle = Handle;
+        BOOLEAN Abort = BluetoothContext->RemoteDisconnected || BluetoothContext->Stopping;
+        KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+
+        if (!Abort && NT_SUCCESS(OpenChannel(DeviceContext, NULL, 0x13, L2CAPCallback, InterruptChannelCompletion)))
+        {
+            return;
+        }
+    }
+
+    BluetoothFailOpen(DeviceContext);
 }
 
 VOID InterruptChannelCompletion(_In_ WDFREQUEST Request, _In_ WDFIOTARGET IoTarget, _In_ PWDF_REQUEST_COMPLETION_PARAMS Params, _In_ WDFCONTEXT Context)
@@ -416,38 +566,46 @@ VOID InterruptChannelCompletion(_In_ WDFREQUEST Request, _In_ WDFIOTARGET IoTarg
     NTSTATUS Status = Params->IoStatus.Status;
     PDEVICE_CONTEXT DeviceContext = GetDeviceContext(WdfIoTargetGetDevice(IoTarget));
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
-    struct _BRB_L2CA_OPEN_CHANNEL* UsedBRBOpenChannel = (struct _BRB_L2CA_OPEN_CHANNEL*)Context;
+    L2CAP_CHANNEL_HANDLE Handle = ((struct _BRB_L2CA_OPEN_CHANNEL*)Context)->ChannelHandle;
 
     TraceStatus("Interrupt Channel Open Result", Status);
+    CleanUpCompletedRequest(Request, IoTarget, Context);
 
     if (!NT_SUCCESS(Status))
     {
-        CleanUpCompletedRequest(Request, IoTarget, Context);
-
-        BluetoothCloseChannels(DeviceContext);
-        BluetoothContext->ConnectionState = WiimoteStateDisconnected;
-        WiimoteReset(DeviceContext);
+        BluetoothFailOpen(DeviceContext);
         return;
     }
 
-    BluetoothContext->InterruptChannelHandle = UsedBRBOpenChannel->ChannelHandle;
-    CleanUpCompletedRequest(Request, IoTarget, Context);
+    LARGE_INTEGER nowTime;
+    KeQuerySystemTime(&nowTime);
 
-    // --- SUCCESSFULLY CONNECTED! ---
-    BluetoothContext->ConnectionState = WiimoteStateConnected;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+    BluetoothContext->InterruptChannelHandle = Handle;
+    BOOLEAN Abort = BluetoothContext->RemoteDisconnected || BluetoothContext->Stopping;
+    if (!Abort)
+    {
+        BluetoothContext->ConnectedSince = nowTime;
+        BluetoothContext->ConnectionState = WiimoteStateConnected;
+    }
+    KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
 
-    Trace("L2CAP Channels successfully established! Starting reader & Wiimote initialization...");
+    if (Abort)
+    {
+        BluetoothFailOpen(DeviceContext);
+        return;
+    }
 
-    // Start continuous L2CAP packet reader immediately so no incoming data is missed
+    Trace("L2CAP Channels established. Starting reader & Wiimote initialization...");
     BluetoothStartContiniousReader(DeviceContext);
-
-    // Start Wiimote hardware report mode initialization
     WiimoteStart(DeviceContext);
+    KeSetEvent(&BluetoothContext->OpenIdle, IO_NO_INCREMENT, FALSE); // must be last
 }
 
 NTSTATUS BluetoothOpenChannels(_In_ PDEVICE_CONTEXT DeviceContext)
 {
-    return OpenChannel(DeviceContext, NULL, 0x11, NULL, ControlChannelCompletion);
+    return OpenChannel(DeviceContext, NULL, 0x11, L2CAPCallback, ControlChannelCompletion);
 }
 
 NTSTATUS CloseChannel(_In_ PDEVICE_CONTEXT DeviceContext, _In_ L2CAP_CHANNEL_HANDLE ChannelHandle)
@@ -455,39 +613,58 @@ NTSTATUS CloseChannel(_In_ PDEVICE_CONTEXT DeviceContext, _In_ L2CAP_CHANNEL_HAN
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
     if (ChannelHandle == NULL) return STATUS_SUCCESS;
 
-    // Safety Check: Bluetooth Verifier BSOD Prevention
-    // Never invoke SendBRBSynchronous at DISPATCH_LEVEL
-    if (KeGetCurrentIrql() > PASSIVE_LEVEL)
-    {
-        Trace("CloseChannel called at DISPATCH_LEVEL. Skipping synchronous BRB.");
-        return STATUS_SUCCESS;
-    }
-
     struct _BRB_L2CA_CLOSE_CHANNEL* BRBCloseChannel = (struct _BRB_L2CA_CLOSE_CHANNEL*)BluetoothContext->ProfileDriverInterface.BthAllocateBrb(BRB_L2CA_CLOSE_CHANNEL, BLUETOOTH_POOL_TAG);
     if (BRBCloseChannel == NULL) return STATUS_INSUFFICIENT_RESOURCES;
 
     BRBCloseChannel->BtAddress = BluetoothContext->DeviceAddress;
     BRBCloseChannel->ChannelHandle = ChannelHandle;
 
-    NTSTATUS Status = SendBRBSynchronous(DeviceContext, NULL, (struct _BRB*)BRBCloseChannel);
+    NTSTATUS Status = SendBRBSynchronous(DeviceContext, NULL, (struct _BRB*)BRBCloseChannel, FALSE);
     BluetoothContext->ProfileDriverInterface.BthFreeBrb((struct _BRB*)BRBCloseChannel);
     return Status;
+}
+
+static VOID BluetoothCloseChannelsLocked(_In_ PDEVICE_CONTEXT DeviceContext)
+{
+    PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
+    LARGE_INTEGER delay;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+    L2CAP_CHANNEL_HANDLE intHandle = BluetoothContext->InterruptChannelHandle;
+    L2CAP_CHANNEL_HANDLE ctrlHandle = BluetoothContext->ControlChannelHandle;
+    BluetoothContext->InterruptChannelHandle = NULL;
+    BluetoothContext->ControlChannelHandle = NULL;
+    BluetoothContext->ConnectionState = WiimoteStateDisconnected;
+    BluetoothContext->ConnectedSince.QuadPart = 0;
+    KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+
+    // Handles are now hidden from new I/O; let I/O that already took one drain
+    delay.QuadPart = -10000LL; // 1 ms
+    for (ULONG spin = 0; spin < 500 && ReadAcquire(&BluetoothContext->ActiveIoCount) > 0; spin++)
+    {
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+
+    // Close even after a remote disconnect: L2CAP requires it to release the channel
+    if (intHandle != NULL) CloseChannel(DeviceContext, intHandle);
+    if (ctrlHandle != NULL) CloseChannel(DeviceContext, ctrlHandle);
+
+    // The pending read must be back before the channels can be reused or the device removed
+    delay.QuadPart = -20000000LL; // 2 s
+    if (KeWaitForSingleObject(&BluetoothContext->ReaderIdle, Executive, KernelMode, FALSE, &delay) == STATUS_TIMEOUT)
+    {
+        WdfRequestCancelSentRequest(BluetoothContext->ReaderRequest);
+        KeWaitForSingleObject(&BluetoothContext->ReaderIdle, Executive, KernelMode, FALSE, NULL);
+    }
 }
 
 NTSTATUS BluetoothCloseChannels(_In_ PDEVICE_CONTEXT DeviceContext)
 {
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
-
-    if (BluetoothContext->InterruptChannelHandle != NULL) {
-        CloseChannel(DeviceContext, BluetoothContext->InterruptChannelHandle);
-        BluetoothContext->InterruptChannelHandle = NULL;
-    }
-
-    if (BluetoothContext->ControlChannelHandle != NULL) {
-        CloseChannel(DeviceContext, BluetoothContext->ControlChannelHandle);
-        BluetoothContext->ControlChannelHandle = NULL;
-    }
-
+    WdfWaitLockAcquire(BluetoothContext->ChannelLock, NULL);
+    BluetoothCloseChannelsLocked(DeviceContext);
+    WdfWaitLockRelease(BluetoothContext->ChannelLock);
     return STATUS_SUCCESS;
 }
 
@@ -497,21 +674,35 @@ NTSTATUS BluetoothTransferToDevice(_In_ PDEVICE_CONTEXT DeviceContext, _In_ WDFR
     size_t BufferSize;
 
     L2CAP_CHANNEL_HANDLE targetChannel = NULL;
-    if (BluetoothContext->ControlChannelHandle != NULL)
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+    if (BluetoothContext->ConnectionState == WiimoteStateConnected || BluetoothContext->ConnectionState == WiimoteStateConnecting)
     {
-        targetChannel = BluetoothContext->ControlChannelHandle;
+        if (BluetoothContext->ControlChannelHandle != NULL)
+        {
+            targetChannel = BluetoothContext->ControlChannelHandle;
+        }
+        else if (BluetoothContext->InterruptChannelHandle != NULL)
+        {
+            targetChannel = BluetoothContext->InterruptChannelHandle;
+        }
     }
-    else if (BluetoothContext->InterruptChannelHandle != NULL)
+    if (targetChannel != NULL) InterlockedIncrement(&BluetoothContext->ActiveIoCount);
+    KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
+
+    if (targetChannel == NULL)
     {
-        targetChannel = BluetoothContext->InterruptChannelHandle;
-    }
-    else
-    {
+        if (!Synchronous && Request != NULL) WdfObjectDelete(Request);
         return STATUS_INVALID_HANDLE;
     }
 
     struct _BRB_L2CA_ACL_TRANSFER* BRBTransfer = (struct _BRB_L2CA_ACL_TRANSFER*)BluetoothContext->ProfileDriverInterface.BthAllocateBrb(BRB_L2CA_ACL_TRANSFER, BLUETOOTH_POOL_TAG);
-    if (BRBTransfer == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    if (BRBTransfer == NULL)
+    {
+        InterlockedDecrement(&BluetoothContext->ActiveIoCount);
+        if (!Synchronous && Request != NULL) WdfObjectDelete(Request);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
 
     BRBTransfer->BtAddress = BluetoothContext->DeviceAddress;
     BRBTransfer->ChannelHandle = targetChannel;
@@ -525,108 +716,136 @@ NTSTATUS BluetoothTransferToDevice(_In_ PDEVICE_CONTEXT DeviceContext, _In_ WDFR
     {
         Status = SendBRBSynchronous(DeviceContext, Request, (struct _BRB*)BRBTransfer);
         BluetoothContext->ProfileDriverInterface.BthFreeBrb((struct _BRB*)BRBTransfer);
+        InterlockedDecrement(&BluetoothContext->ActiveIoCount);
     }
     else
     {
+        InterlockedIncrement(&BluetoothContext->PendingWrites);
         Status = SendBRB(DeviceContext, Request, (struct _BRB*)BRBTransfer, TransferToDeviceCompletion);
-        if (!NT_SUCCESS(Status)) BluetoothContext->ProfileDriverInterface.BthFreeBrb((struct _BRB*)BRBTransfer);
+        if (!NT_SUCCESS(Status))
+        {
+            InterlockedDecrement(&BluetoothContext->PendingWrites);
+            InterlockedDecrement(&BluetoothContext->ActiveIoCount);
+            BluetoothContext->ProfileDriverInterface.BthFreeBrb((struct _BRB*)BRBTransfer);
+        }
     }
     return Status;
 }
 
 VOID TransferToDeviceCompletion(_In_ WDFREQUEST Request, _In_ WDFIOTARGET IoTarget, _In_ PWDF_REQUEST_COMPLETION_PARAMS Params, _In_ WDFCONTEXT Context)
 {
+    PDEVICE_CONTEXT DeviceContext = GetDeviceContext(WdfIoTargetGetDevice(IoTarget));
     UNREFERENCED_PARAMETER(Params);
+    InterlockedDecrement(&DeviceContext->BluetoothContext.PendingWrites);
+    InterlockedDecrement(&DeviceContext->BluetoothContext.ActiveIoCount);
     CleanUpCompletedRequest(Request, IoTarget, Context);
 }
 
-NTSTATUS ReadFromDevice(_In_ PDEVICE_CONTEXT DeviceContext, _In_ WDFREQUEST Request, _In_ struct _BRB_L2CA_ACL_TRANSFER* BRB, _In_reads_(ReadBufferSize) PVOID ReadBuffer, _In_ SIZE_T ReadBufferSize)
+// Runs at <= DISPATCH_LEVEL. Sends one read, or marks the reader stopped.
+static VOID ReaderSubmit(_In_ PDEVICE_CONTEXT DeviceContext)
 {
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
+    WDFREQUEST Request = BluetoothContext->ReaderRequest;
+    struct _BRB_L2CA_ACL_TRANSFER* BRB = &BluetoothContext->ReaderBrb;
+    L2CAP_CHANNEL_HANDLE intHandle = NULL;
+    KIRQL oldIrql;
 
-    if (BluetoothContext->InterruptChannelHandle == NULL) return STATUS_INVALID_HANDLE;
+    KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+    if (BluetoothContext->ConnectionState == WiimoteStateConnected)
+    {
+        intHandle = BluetoothContext->InterruptChannelHandle;
+    }
+    if (intHandle != NULL) InterlockedIncrement(&BluetoothContext->ActiveIoCount); // holds off close while we send
+    KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
 
-    BRB->BtAddress = BluetoothContext->DeviceAddress;
-    BRB->ChannelHandle = BluetoothContext->InterruptChannelHandle;
-    BRB->TransferFlags = ACL_TRANSFER_DIRECTION_IN | ACL_SHORT_TRANSFER_OK;
-    BRB->BufferMDL = NULL;
-    BRB->Buffer = ReadBuffer;
-    BRB->BufferSize = (ULONG)ReadBufferSize;
+    if (intHandle == NULL)
+    {
+        KeSetEvent(&BluetoothContext->ReaderIdle, IO_NO_INCREMENT, FALSE);
+        return;
+    }
 
-    NTSTATUS Status = SendBRB(DeviceContext, Request, (struct _BRB*)BRB, ReadFromDeviceCompletion);
-    if (!NT_SUCCESS(Status)) TraceStatus("SendBRB Read Failed", Status);
-    return Status;
+    WDF_REQUEST_REUSE_PARAMS Reuse;
+    WDF_REQUEST_REUSE_PARAMS_INIT(&Reuse, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
+    NTSTATUS Status = WdfRequestReuse(Request, &Reuse);
+
+    if (NT_SUCCESS(Status))
+    {
+        BluetoothContext->ProfileDriverInterface.BthReuseBrb((struct _BRB*)BRB, BRB_L2CA_ACL_TRANSFER);
+        RtlZeroMemory(BluetoothContext->ReaderBuffer, sizeof(BluetoothContext->ReaderBuffer));
+        BRB->BtAddress = BluetoothContext->DeviceAddress;
+        BRB->ChannelHandle = intHandle;
+        BRB->TransferFlags = ACL_TRANSFER_DIRECTION_IN | ACL_SHORT_TRANSFER_OK;
+        BRB->BufferMDL = NULL;
+        BRB->Buffer = BluetoothContext->ReaderBuffer;
+        BRB->BufferSize = sizeof(BluetoothContext->ReaderBuffer);
+
+        Status = WdfIoTargetFormatRequestForInternalIoctlOthers(DeviceContext->IoTarget, Request,
+            IOCTL_INTERNAL_BTH_SUBMIT_BRB, BluetoothContext->ReaderMemory, NULL, NULL, NULL, NULL, NULL);
+    }
+
+    if (NT_SUCCESS(Status))
+    {
+        WdfRequestSetCompletionRoutine(Request, ReadFromDeviceCompletion, DeviceContext);
+        if (!WdfRequestSend(Request, DeviceContext->IoTarget, WDF_NO_SEND_OPTIONS))
+        {
+            Status = WdfRequestGetStatus(Request);
+        }
+    }
+
+    InterlockedDecrement(&BluetoothContext->ActiveIoCount);
+
+    if (!NT_SUCCESS(Status))
+    {
+        TraceStatus("Read submit failed", Status);
+        KeSetEvent(&BluetoothContext->ReaderIdle, IO_NO_INCREMENT, FALSE);
+    }
+}
+
+VOID ReaderDpcRoutine(_In_ PKDPC Dpc, _In_opt_ PVOID Context, _In_opt_ PVOID Arg1, _In_opt_ PVOID Arg2)
+{
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(Arg1);
+    UNREFERENCED_PARAMETER(Arg2);
+    if (Context != NULL) ReaderSubmit((PDEVICE_CONTEXT)Context);
 }
 
 VOID ReadFromDeviceCompletion(_In_ WDFREQUEST Request, _In_ WDFIOTARGET IoTarget, _In_ PWDF_REQUEST_COMPLETION_PARAMS Params, _In_ WDFCONTEXT Context)
 {
+    UNREFERENCED_PARAMETER(Request);
+    UNREFERENCED_PARAMETER(IoTarget);
     NTSTATUS Status = Params->IoStatus.Status;
-    PDEVICE_CONTEXT DeviceContext = GetDeviceContext(WdfIoTargetGetDevice(IoTarget));
+    PDEVICE_CONTEXT DeviceContext = (PDEVICE_CONTEXT)Context;
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
-    struct _BRB_L2CA_ACL_TRANSFER* BRB = (struct _BRB_L2CA_ACL_TRANSFER*)Context;
-    WDF_REQUEST_REUSE_PARAMS RequestReuseParams;
+    struct _BRB_L2CA_ACL_TRANSFER* BRB = &BluetoothContext->ReaderBrb;
 
     if (!NT_SUCCESS(Status))
     {
-        TraceStatus("Continuous reader received error completion status", Status);
-        BluetoothContext->ProfileDriverInterface.BthFreeBrb((struct _BRB*)BRB);
-        WdfObjectDelete(Request);
+        TraceStatus("Continuous reader stopped", Status);
 
-        // CRITICAL BSOD FIX: Continuous reader completion routine executes at DISPATCH_LEVEL.
-        // Safely clear channel handles without calling synchronous BRB functions at DISPATCH_LEVEL.
-        BluetoothContext->InterruptChannelHandle = NULL;
-        BluetoothContext->ControlChannelHandle = NULL;
-        BluetoothContext->ConnectionState = WiimoteStateDisconnected;
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&BluetoothContext->StateLock, &oldIrql);
+        BOOLEAN Dropped = (BluetoothContext->ConnectionState == WiimoteStateConnected);
+        if (Dropped) BluetoothSetDisconnectedLocked(BluetoothContext, TRUE);
+        KeReleaseSpinLock(&BluetoothContext->StateLock, oldIrql);
 
-        WiimoteReset(DeviceContext);
-        SignalDeviceIsGone(DeviceContext);
+        if (Dropped) BluetoothQueueDisconnectCleanup(DeviceContext);
+        KeSetEvent(&BluetoothContext->ReaderIdle, IO_NO_INCREMENT, FALSE); // must be last
         return;
     }
 
-    PVOID ReadBuffer = BRB->Buffer;
-    size_t ReadBufferSize = BRB->BufferSize;
+    (VOID)WiimoteProcessReport(DeviceContext, BluetoothContext->ReaderBuffer, BRB->BufferSize - BRB->RemainingBufferSize);
 
-    Status = WiimoteProcessReport(DeviceContext, ReadBuffer, (ReadBufferSize - BRB->RemainingBufferSize));
-    if (!NT_SUCCESS(Status))
-    {
-        WdfObjectDelete(Request);
-        return;
-    }
-
-    BluetoothContext->ProfileDriverInterface.BthReuseBrb((struct _BRB*)BRB, BRB_L2CA_ACL_TRANSFER);
-
-    WDF_REQUEST_REUSE_PARAMS_INIT(&RequestReuseParams, WDF_REQUEST_REUSE_NO_FLAGS, STATUS_SUCCESS);
-    if (!NT_SUCCESS(WdfRequestReuse(Request, &RequestReuseParams)))
-    {
-        WdfObjectDelete(Request);
-        return;
-    }
-
-    RtlSecureZeroMemory(ReadBuffer, ReadBufferSize);
-    ReadFromDevice(DeviceContext, Request, BRB, ReadBuffer, BluetoothContext->ReadBufferSize);
+    // Resubmitting here would recurse whenever a read completes inline and can overflow the kernel stack
+    KeInsertQueueDpc(&BluetoothContext->ReaderDpc, NULL, NULL);
 }
 
 NTSTATUS BluetoothStartContiniousReader(_In_ PDEVICE_CONTEXT DeviceContext)
 {
-    CONST size_t ReadBufferSize = 50;
-    WDFREQUEST Request;
-    WDFMEMORY Memory;
-    PVOID ReadBuffer = NULL;
     PBLUETOOTH_DEVICE_CONTEXT BluetoothContext = &(DeviceContext->BluetoothContext);
-
     Trace("StartContiniousReader");
 
-    NTSTATUS Status = BluetoothCreateRequestAndBuffer(DeviceContext->Device, DeviceContext->IoTarget, ReadBufferSize, &Request, &Memory, &ReadBuffer);
-    if (!NT_SUCCESS(Status)) return Status;
-
-    BluetoothContext->ReadBufferSize = ReadBufferSize;
-
-    struct _BRB* BRB = BluetoothContext->ProfileDriverInterface.BthAllocateBrb(BRB_L2CA_ACL_TRANSFER, BLUETOOTH_POOL_TAG);
-    if (BRB == NULL)
-    {
-        WdfObjectDelete(Request);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    return ReadFromDevice(DeviceContext, Request, (struct _BRB_L2CA_ACL_TRANSFER*)BRB, ReadBuffer, ReadBufferSize);
+    BluetoothContext->ProfileDriverInterface.BthInitializeBrb((struct _BRB*)&BluetoothContext->ReaderBrb, BRB_L2CA_ACL_TRANSFER);
+    KeClearEvent(&BluetoothContext->ReaderIdle);
+    ReaderSubmit(DeviceContext);
+    return STATUS_SUCCESS;
 }
